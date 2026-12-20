@@ -1,0 +1,78 @@
+name: release
+
+# Runs when a release is published, or by hand for an existing tag.
+# The "release" job builds and tests the launcher and checks the release assets.
+# The "virustotal" job scans DeniaLauncherSetup.exe from the release on VirusTotal.
+# Both jobs use an environment, so they show under "Deployments" as "release" and "VirusTotal".
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.6.1
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    environment: release
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --workspace
+      - name: Build launcher and Setup
+        run: cargo build --release
+      - name: Check the release assets
+        shell: pwsh
+        run: |
+          gh release view "$env:TAG" --json assets --jq '.assets[].name'
+          $assets = gh release view "$env:TAG" --json assets --jq '.assets[].name'
+          if ($assets -notcontains 'DeniaLauncherSetup.exe') {
+            Write-Error "DeniaLauncherSetup.exe is not attached to release $env:TAG"
+            exit 1
+          }
+
+  virustotal:
+    runs-on: ubuntu-latest
+    environment:
+      name: VirusTotal
+      url: ${{ steps.report.outputs.url }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+    steps:
+      - name: Download DeniaLauncherSetup.exe
+        if: env.VT_API_KEY != ''
+        run: gh release download "$TAG" --dir vt --pattern 'DeniaLauncherSetup.exe'
+      - name: Scan on VirusTotal
+        id: report
+        if: env.VT_API_KEY != ''
+        run: |
+          set -euo pipefail
+          exe=vt/DeniaLauncherSetup.exe
+          sha=$(sha256sum "$exe" | cut -d' ' -f1)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "x-apikey: $VT_API_KEY" "https://www.virustotal.com/api/v3/files/$sha")
+          if [ "$code" != "200" ]; then
+            curl -sS --fail -H "x-apikey: $VT_API_KEY" -F "file=@$exe" https://www.virustotal.com/api/v3/files > /dev/null
+            echo "uploaded $sha"
+          else
+            echo "already on VirusTotal: $sha"
+          fi
+          url="https://www.virustotal.com/gui/file/$sha"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "VirusTotal report: $url" >> "$GITHUB_STEP_SUMMARY"
+      - name: No VirusTotal key
+        if: env.VT_API_KEY == ''
+        run: echo "::warning::VT_API_KEY is not set in the VirusTotal environment; the scan was skipped"
